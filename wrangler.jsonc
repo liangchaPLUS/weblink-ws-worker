@@ -10,7 +10,7 @@
   },
   "routes": [
     {
-      "pattern": "ws.webl.ink",
+      "pattern": "weblinkws.liangchaplus.top",
       "custom_domain": true,
     },
   ],
