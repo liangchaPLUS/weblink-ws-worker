@@ -2,6 +2,7 @@ import { env, exports as workerExports } from "cloudflare:workers";
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RawSignal, TransferClient } from "../src/protocol";
+import worker from "../src/index";
 
 class SocketInbox {
   challenge = "";
@@ -168,6 +169,31 @@ afterEach(async () => {
 });
 
 describe("Worker entrypoint", () => {
+  it("rejects excess WebSocket connections before touching the room store", async () => {
+    const limit = vi.fn(async () => ({ success: false }));
+    const response = await worker.fetch(
+      new Request("https://ws.webl.ink/?room=hidden-room", {
+        headers: {
+          Upgrade: "websocket",
+          "CF-Connecting-IP": "192.0.2.15",
+        },
+      }),
+      { WS_CONNECT_LIMITER: { limit } } as unknown as Env,
+    );
+    expect(response.status).toBe(429);
+    expect(limit).toHaveBeenCalledWith({ key: "websocket:192.0.2.15" });
+    expect(response.headers.get("retry-after")).toBe("60");
+  });
+
+  it("does not subject the intentionally public TURN route to WS limits", async () => {
+    const response = await worker.fetch(
+      new Request("https://ws.webl.ink/turn-credentials", {
+        method: "OPTIONS",
+      }),
+      {} as Env,
+    );
+    expect(response.status).toBe(204);
+  });
   it("routes TURN preflight and method checks without room membership", async () => {
     const preflight = await workerExports.default.fetch(
       new Request("https://ws.webl.ink/turn-credentials", {
@@ -198,6 +224,164 @@ describe("Worker entrypoint", () => {
 });
 
 describe("SignalingRoom", () => {
+  it.each(["leave", "grace expiry"])(
+    "clears the last member's room despite a pending handshake (%s)",
+    async (exit) => {
+      const roomId = crypto.randomUUID();
+      const { inbox: owner, stub } = await connect(roomId, "old-hash");
+      await owner.next();
+      await join(owner, client("owner"));
+      if (exit === "grace expiry") {
+        owner.close();
+        await waitForStoredStatus(stub, "owner", "disconnected");
+      }
+
+      const { inbox: pending } = await connect(roomId, "next-hash");
+      expect((await pending.next()).data).toBe("old-hash");
+      if (exit === "leave") {
+        owner.send({ type: "leave", data: undefined });
+      } else {
+        // Wake the object with an expired member and a still-fresh handshake.
+        await runInDurableObject(stub, async (_instance, state) => {
+          const member =
+            await state.storage.get<Record<string, unknown>>("client:owner");
+          await state.storage.put("client:owner", {
+            ...member,
+            expiresAt: Date.now() - 1,
+          });
+        });
+        await evictDurableObject(stub);
+        await runInDurableObject(stub, async (instance) => {
+          if (!instance.alarm) throw new Error("Missing room alarm");
+          await instance.alarm();
+        });
+      }
+
+      await vi.waitFor(async () => {
+        const stored = await runInDurableObject(
+          stub,
+          async (_instance, state) => ({
+            keys: [...(await state.storage.list()).keys()],
+            alarm: await state.storage.getAlarm(),
+          }),
+        );
+        expect(stored).toEqual({ keys: [], alarm: null });
+        expect(pending.socket.readyState).toBe(WebSocket.CLOSED);
+      });
+      const { inbox: fresh } = await connect(roomId, "next-hash");
+      expect((await fresh.next()).data).toBe("next-hash");
+      await join(fresh, client("next"));
+    },
+  );
+
+  it("discards orphaned room metadata on wake", async () => {
+    const roomId = crypto.randomUUID();
+    const stub = env.ROOMS.get(env.ROOMS.idFromName(roomId));
+    await runInDurableObject(stub, async (_instance, state) => {
+      await state.storage.put("room:meta", { passwordHash: "old-hash" });
+    });
+    await evictDurableObject(stub);
+    const { inbox } = await connect(roomId, "new-hash");
+    expect((await inbox.next()).data).toBe("new-hash");
+    await join(inbox, client("first"));
+  });
+
+  it("lets another pending socket create a room if nobody has joined yet", async () => {
+    const roomId = crypto.randomUUID();
+    const { inbox: abandoned } = await connect(roomId);
+    const { inbox: creator, stub } = await connect(roomId, "new-hash");
+    await abandoned.next();
+    await creator.next();
+    abandoned.close();
+    await vi.waitFor(async () => {
+      const open = await runInDurableObject(
+        stub,
+        async (_instance, state) =>
+          state.getWebSockets().filter((s) => s.readyState === WebSocket.OPEN)
+            .length,
+      );
+      expect(open).toBe(1);
+    });
+    await join(creator, client("creator"));
+  });
+
+  it.each(["", "owner-hash"])(
+    "requires a fresh handshake when another verifier wins (owner=%s)",
+    async (ownerHash) => {
+      const room = crypto.randomUUID();
+      const pending = (await connect(room, ownerHash ? "" : "pending-hash"))
+        .inbox;
+      expect((await pending.next()).data).toBe(
+        ownerHash ? null : "pending-hash",
+      );
+      const owner = (await connect(room, ownerHash)).inbox;
+      expect((await owner.next()).data).toBe(ownerHash || null);
+      await join(owner, client("owner"));
+      const closed = new Promise<CloseEvent>((resolve) =>
+        pending.socket.addEventListener("close", resolve, { once: true }),
+      );
+      pending.send({ type: "join", data: client("late") });
+      expect((await closed).code).toBe(1013);
+
+      const retry = (await connect(room, "new-salted-hash")).inbox;
+      expect((await retry.next()).data).toBe(ownerHash || null);
+      await join(retry, client("late"));
+    },
+  );
+
+  it("does not store a room until a valid join, including across multiple handshakes", async () => {
+    const roomId = crypto.randomUUID();
+    const first = await connect(roomId, "unjoined-hash");
+    expect(await first.inbox.next()).toMatchObject({
+      type: "connected",
+      data: "unjoined-hash",
+    });
+    const before = await runInDurableObject(
+      first.stub,
+      async (_instance, state) => state.storage.get("room:meta"),
+    );
+    expect(before).toBeUndefined();
+
+    const owner = await connect(roomId, "joined-hash");
+    expect(await owner.inbox.next()).toMatchObject({
+      type: "connected",
+      data: "joined-hash",
+    });
+    await join(owner.inbox, client("joined-owner"));
+    const after = await runInDurableObject(
+      first.stub,
+      async (_instance, state) =>
+        state.storage.get<{ passwordHash: string | null }>("room:meta"),
+    );
+    expect(after?.passwordHash).toBe("joined-hash");
+
+    const later = await connect(roomId, "third-hash");
+    expect(await later.inbox.next()).toMatchObject({
+      type: "connected",
+      data: "joined-hash",
+    });
+  });
+
+  it("expires idle unjoined WebSockets", async () => {
+    const { inbox, stub } = await connect(crypto.randomUUID());
+    await inbox.next();
+    await runInDurableObject(stub, async (instance, state) => {
+      const socket = state.getWebSockets()[0]!;
+      const attachment = socket.deserializeAttachment() as Record<
+        string,
+        unknown
+      >;
+      socket.serializeAttachment({
+        ...attachment,
+        joinDeadline: Date.now() - 1,
+      });
+      if (!instance.alarm) throw new Error("Durable Object alarm missing");
+      await instance.alarm();
+    });
+    await vi.waitFor(() => {
+      expect(inbox.socket.readyState).toBe(WebSocket.CLOSED);
+    });
+  });
   it("keeps the first room password and strips profile fields", async () => {
     const roomId = crypto.randomUUID();
     const alice = await connect(roomId, "password-hash");
